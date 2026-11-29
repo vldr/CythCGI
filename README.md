@@ -34,7 +34,7 @@ The following installation is for `nginx`, some of the steps listed may work for
 1. [Build](#building) or [download](https://github.com/vldr/CythCGI/releases/latest) a precompiled binary of CythCGI.
 2. Place the CythCGI binary somewhere, for this installation, it will be placed in `/path/to/cyth-cgi`.
 * Make sure you enable executable permissions for this binary, for instance, `chmod +x cyth-cgi`.
-* Make sure your web server's user can access and run the executable, for this installation, the `nginx` user will be running this executable.
+* Make sure your web server's user can access and run the executable, for this installation, the `www-data` user will be running this executable.
 
 3. Create a `cyth.service` file and place it inside `/etc/systemd/system/` with the following contents:
 ```ini
@@ -44,8 +44,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=nginx
-Group=nginx
+User=www-data
+Group=www-data
 ExecStart=/path/to/cyth-cgi /run/cyth/cyth.sock
 RuntimeDirectory=cyth
 RuntimeDirectoryMode=0755
@@ -59,7 +59,7 @@ StandardOutput=journal
 WantedBy=multi-user.target
 ```
 - Change `/path/to/cyth-cgi` to your executable's path.
-- Update `User=nginx`, `Group=nginx` to whichever user your web server uses.
+- Update `User=www-data`, `Group=www-data` to whichever user your web server uses.
 
 4. Run the following commands to enable the `cyth-cgi` service:
 ```bash

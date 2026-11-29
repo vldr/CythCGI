@@ -21,5 +21,5 @@ for JsonValue item in array
   average += num
   max = num > max ? num : max
 
-print("Average " + average / array.length +
+println("Average " + average / array.length +
       " Max " + max)

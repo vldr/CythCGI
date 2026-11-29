@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
     slice,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    hint::black_box,
 };
 
 use flate2::{write::GzEncoder, Compression};
@@ -59,39 +60,39 @@ struct Context {
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct Functions {
-    json_number: unsafe extern "C" fn(number: f32) -> *const c_void,
-    json_bool: unsafe extern "C" fn(bool: bool) -> *const c_void,
-    json_string: unsafe extern "C" fn(string: *const CyString) -> *const c_void,
-    json_array: unsafe extern "C" fn(array: *const CyArray<*const c_void>) -> *const c_void,
-    json_object: unsafe extern "C" fn(map: *const c_void) -> *const c_void,
     map_init: unsafe extern "C" fn(this: *const c_void) -> *const c_void,
     map_set: unsafe extern "C" fn(this: *const c_void, key: *const CyString, value: *const c_void),
 }
 
 impl Default for Functions {
     fn default() -> Self {
-        unsafe { std::mem::transmute::<[usize; 7], Functions>([0; 7]) }
+        unsafe {
+            Functions {
+                map_init: std::mem::transmute(black_box(0u64)),
+                map_set: std::mem::transmute(black_box(0u64)),
+            }
+        }
     }
 }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct CyString {
-    pub size: i32,
+    pub length: i32,
     pub data: [u8; 0],
 }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct CyArray<T> {
-    pub size: i32,
+    pub length: i32,
     pub capacity: i32,
     pub data: *mut T,
 }
 
 impl<T> CyArray<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        unsafe { std::slice::from_raw_parts(self.data, self.size as usize).iter() }
+        unsafe { std::slice::from_raw_parts(self.data, self.length as usize).iter() }
     }
 }
 
@@ -150,7 +151,7 @@ fn cyth_new_string(string: &str) -> *mut CyString {
             std::alloc::handle_alloc_error(layout);
         }
 
-        (*cyth_string).size = string.len() as i32;
+        (*cyth_string).length = string.len() as i32;
         ptr::copy_nonoverlapping(
             string.as_ptr(),
             (*cyth_string).data.as_mut_ptr(),
@@ -163,9 +164,9 @@ fn cyth_new_string(string: &str) -> *mut CyString {
 
 fn cyth_new_array<T: Copy>(list: impl ExactSizeIterator<Item = T>) -> *const CyArray<T> {
     unsafe {
-        let data_size = list.len();
+        let data_length = list.len();
         let data_atomic = !std::any::type_name::<T>().starts_with("*") as i32;
-        let data_layout = Layout::array::<T>(data_size).unwrap();
+        let data_layout = Layout::array::<T>(data_length).unwrap();
         let data_ptr = cyth_alloc(data_atomic, data_layout.size()) as *mut T;
         if data_ptr.is_null() {
             std::alloc::handle_alloc_error(data_layout);
@@ -181,12 +182,16 @@ fn cyth_new_array<T: Copy>(list: impl ExactSizeIterator<Item = T>) -> *const CyA
             std::alloc::handle_alloc_error(cyth_array_layout);
         }
 
-        (*cyth_array).size = data_size as i32;
-        (*cyth_array).capacity = data_size as i32;
+        (*cyth_array).length = data_length as i32;
+        (*cyth_array).capacity = data_length as i32;
         (*cyth_array).data = data_ptr;
 
         cyth_array
     }
+}
+
+fn cyth_tag(tag: usize, bits: usize) -> *const c_void {
+    ((tag << 48) | bits) as *const c_void
 }
 
 fn cyth_new_json(value: &serde_json::Value) -> *const c_void {
@@ -194,18 +199,18 @@ fn cyth_new_json(value: &serde_json::Value) -> *const c_void {
 
     match value {
         serde_json::Value::Null => null(),
-        serde_json::Value::Bool(value) => unsafe { (context.functions.json_bool)(*value) },
-        serde_json::Value::Number(value) => unsafe {
-            (context.functions.json_number)(value.as_f64().unwrap() as f32)
+        serde_json::Value::Bool(value) => {
+            cyth_tag(1, *value as usize)
         },
-        serde_json::Value::String(value) => unsafe {
-            (context.functions.json_string)(cyth_new_string(value))
+        serde_json::Value::Number(value) => {
+            cyth_tag(2, (value.as_f64().unwrap() as f32).to_bits() as usize)
         },
-        serde_json::Value::Array(values) => unsafe {
-            (context.functions.json_array)(cyth_new_array(
-                values.iter().map(cyth_new_json),
-            ))
+        serde_json::Value::String(value) => {
+            cyth_tag(3, cyth_new_string(value) as usize)
         },
+        serde_json::Value::Array(values) => {
+            cyth_tag(4, cyth_new_array(values.iter().map(cyth_new_json)) as usize)
+        }
         serde_json::Value::Object(map) => unsafe {
             let this = (context.functions.map_init)(null());
 
@@ -213,7 +218,7 @@ fn cyth_new_json(value: &serde_json::Value) -> *const c_void {
                 (context.functions.map_set)(this, cyth_new_string(key), cyth_new_json(value));
             }
 
-            (context.functions.json_object)(this)
+            cyth_tag(5, this as usize)
         },
     }
 }
@@ -221,13 +226,13 @@ fn cyth_new_json(value: &serde_json::Value) -> *const c_void {
 fn cyth_string_to_str<'a>(cyth_string: *const CyString) -> &'a str {
     unsafe {
         let slice =
-            slice::from_raw_parts((*cyth_string).data.as_ptr(), (*cyth_string).size as usize);
+            slice::from_raw_parts((*cyth_string).data.as_ptr(), (*cyth_string).length as usize);
         str::from_utf8_unchecked(slice)
     }
 }
 
 fn cyth_char_array_to_slice<'a>(cyth_array: *const CyArray<u8>) -> &'a [u8] {
-    unsafe { slice::from_raw_parts((*cyth_array).data, (*cyth_array).size as usize) }
+    unsafe { slice::from_raw_parts((*cyth_array).data, (*cyth_array).length as usize) }
 }
 
 extern "C" fn error_callback(
@@ -475,7 +480,6 @@ class Statement
     bool next()
         return sqliteNext(stmt)
 
-alias JsonValue = any
 alias JsonBool = bool
 alias JsonNumber = float
 alias JsonInteger = int
@@ -483,20 +487,7 @@ alias JsonString = string
 alias JsonArray = JsonValue[]
 alias JsonObject = Map<JsonString, JsonValue>
 
-any jsonNumber(JsonNumber value)
-    return value
-
-any jsonString(JsonString value)
-    return value
-
-any jsonBool(JsonBool value)
-    return value
-
-any jsonArray(JsonArray value)
-    return value
-
-any jsonObject(JsonObject value)
-    return value
+any JsonValue = JsonBool | JsonNumber | JsonString | JsonArray | JsonObject | JsonInteger
 
 string jsonEncode(JsonValue value)
     void jsonEncodeString(char[] buffer, string value)
@@ -524,6 +515,9 @@ string jsonEncode(JsonValue value)
         buffer.push('"') 
 
     void jsonEncode(char[] buffer, JsonValue value)
+        if not value
+            buffer.pushString("null")
+
         match value
             case JsonBool
                 buffer.pushString(value ? "true" : "false")
@@ -563,12 +557,6 @@ string jsonEncode(JsonValue value)
                     first = false
 
                 buffer.push('}')
-            
-            default
-                if not value
-                    panic("Unexpected JSON type!")
-
-                buffer.pushString("null")
 
     char[] buffer
     jsonEncode(buffer, value)
@@ -1216,7 +1204,7 @@ fn compile_script(vm: *const c_void) -> c_int {
         }
         cyth_load_function(
             vm,
-            c"any jsonDecode(string n)".as_ptr(),
+            c"JsonValue jsonDecode(string n)".as_ptr(),
             json_decode as *const c_void,
         );
 
@@ -1561,34 +1549,8 @@ fn request(mut req: Request, context: &mut Context, scripts: &mut HashMap<String
                 mappings: context.mappings.clone(),
                 imports: context.imports.clone(),
                 functions: Functions {
-                    json_number: std::mem::transmute(cyth_get_function_unsafe(
-                        vm,
-                        c"jsonNumber.any(float)".as_ptr(),
-                    )),
-                    json_bool: std::mem::transmute(cyth_get_function_unsafe(
-                        vm,
-                        c"jsonBool.any(bool)".as_ptr(),
-                    )),
-                    json_string: std::mem::transmute(cyth_get_function_unsafe(
-                        vm,
-                        c"jsonString.any(string)".as_ptr(),
-                    )),
-                    json_array: std::mem::transmute(cyth_get_function_unsafe(
-                        vm,
-                        c"jsonArray.any(any[])".as_ptr(),
-                    )),
-                    json_object: std::mem::transmute(cyth_get_function_unsafe(
-                        vm,
-                        c"jsonObject.any(Map<string, any>)".as_ptr(),
-                    )),
-                    map_init: std::mem::transmute(cyth_get_function_unsafe(
-                        vm,
-                        c"Map<string, any>".as_ptr(),
-                    )),
-                    map_set: std::mem::transmute(cyth_get_function_unsafe(
-                        vm,
-                        c"Map<string, any>.__set__.void(string, any)".as_ptr(),
-                    )),
+                    map_init: std::mem::transmute(cyth_get_function_unsafe(vm, c"Map<string, JsonValue>".as_ptr())),
+                    map_set: std::mem::transmute(cyth_get_function_unsafe(vm, c"Map<string, JsonValue>.__set__.void(string, JsonValue)".as_ptr())),
                 }.into(),
             };
 

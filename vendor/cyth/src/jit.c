@@ -343,7 +343,7 @@ static int import_callback(CyVM* vm, const char* filename, const char* importer_
 static int string_equals(CyString* left, CyString* right)
 {
   return left == right ||
-         (left->size == right->size && memcmp(left->data, right->data, left->size) == 0);
+         (left->length == right->length && memcmp(left->data, right->data, left->length) == 0);
 }
 
 static CyString* string_int_cast(int n)
@@ -361,7 +361,7 @@ static CyString* string_int_cast(int n)
   uintptr_t size = sizeof(CyString) + length + 1;
 
   CyString* result = GC_malloc_atomic(size);
-  result->size = length;
+  result->length = length;
   result->data[length] = '\0';
   memcpy(result->data, data + index, length);
 
@@ -375,7 +375,7 @@ static CyString* string_float_cast(float n)
   uintptr_t size = sizeof(CyString) + length + 1;
 
   CyString* result = GC_malloc_atomic(size);
-  result->size = length;
+  result->length = length;
   result->data[length] = '\0';
   memcpy(result->data, data, length);
 
@@ -388,7 +388,7 @@ static CyString* string_char_cast(char n)
   uintptr_t size = sizeof(CyString) + length + 1;
 
   CyString* result = GC_malloc_atomic(size);
-  result->size = length;
+  result->length = length;
   result->data[0] = n;
   result->data[length] = '\0';
 
@@ -534,6 +534,14 @@ static MIR_insn_code_t sized_mir_type_to_mov_type(MIR_type_t type)
   UNREACHABLE("Unexpected mir type");
 }
 
+static const char* data_type_to_sized_mir_type_string(CyVM* vm, const char* prefix,
+                                                      DataType data_type)
+{
+  return memory_sprintf("%s.%s.%s", prefix,
+                        MIR_type_str(vm->ctx, data_type_to_sized_mir_type(data_type)),
+                        data_type_is_pointer(data_type) ? "" : "atomic");
+}
+
 static MIR_item_t data_type_to_proto(CyVM* vm, DataType data_type)
 {
   const char* name = data_type_to_string(data_type);
@@ -572,18 +580,16 @@ static MIR_item_t data_type_to_proto(CyVM* vm, DataType data_type)
   return item;
 }
 
-static uint64_t data_type_to_typeid(CyVM* vm, DataType data_type)
+static uint64_t any_type_id(AnyStmt* any, DataType data_type)
 {
-  const char* name = data_type_to_string(data_type);
-  uint64_t id = map_get_s64(&vm->typeids, name);
-
-  if (!id)
+  DataType other_data_type;
+  array_foreach(&any->data_types, other_data_type)
   {
-    id = map_size_s64(&vm->typeids) + 1;
-    map_put_s64(&vm->typeids, name, id);
+    if (equal_data_type(data_type, other_data_type))
+      return _i + 1;
   }
 
-  return id;
+  UNREACHABLE("Type id was not found");
 }
 
 static FuncStmt* get_function_member(DataType data_type, const char* name)
@@ -637,7 +643,7 @@ static void generate_string_literal_expression(CyVM* vm, MIR_op_t dest, const ch
   {
     uintptr_t size = sizeof(CyString) + length + 1;
     CyString* string = memory_alloc(size);
-    string->size = length;
+    string->length = length;
     string->data[length] = '\0';
     memcpy(string->data, literal, length);
 
@@ -714,108 +720,6 @@ static void generate_default_array_initialization(CyVM* vm, MIR_reg_t dest)
   MIR_append_insn(
     vm->ctx, vm->function,
     MIR_new_insn(vm->ctx, MIR_MOV, generate_array_data_op(vm, dest), MIR_new_int_op(vm->ctx, 0)));
-}
-
-static Function* generate_array_push_function(CyVM* vm, DataType data_type,
-                                              DataType element_data_type)
-{
-  const char* name = memory_sprintf("array.push.%s", data_type_to_string(data_type));
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_VOID));
-    MIR_var_t params[] = {
-      { .name = "ptr", .size = 0, .type = data_type_to_sized_mir_type(data_type) },
-      { .name = "value", .size = 0, .type = data_type_to_sized_mir_type(element_data_type) }
-    };
-
-    MIR_item_t previous_function = vm->function;
-    MIR_func_t previous_func = MIR_get_curr_func(vm->ctx);
-    MIR_set_curr_func(vm->ctx, NULL);
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_func_arr(vm->ctx, name, return_type != MIR_T_UNDEF, &return_type,
-                                      sizeof(params) / sizeof_ptr(params), params);
-
-    vm->function = function->func;
-
-    MIR_reg_t ptr = MIR_reg(vm->ctx, "ptr", vm->function->u.func);
-    MIR_reg_t value = MIR_reg(vm->ctx, "value", vm->function->u.func);
-
-    {
-      MIR_label_t push_label = MIR_new_label(vm->ctx);
-      MIR_label_t resize_label = MIR_new_label(vm->ctx);
-
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_BEQS, MIR_new_label_op(vm->ctx, resize_label),
-                                   generate_array_length_op(vm, ptr),
-                                   generate_array_capacity_op(vm, ptr)));
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_JMP, MIR_new_label_op(vm->ctx, push_label)));
-
-      MIR_append_insn(vm->ctx, vm->function, resize_label);
-
-      MIR_reg_t new_size = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
-
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_UMULOS, generate_array_capacity_op(vm, ptr),
-                                   generate_array_capacity_op(vm, ptr),
-                                   MIR_new_int_op(vm->ctx, 2)));
-
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_ADDS, generate_array_capacity_op(vm, ptr),
-                                   generate_array_capacity_op(vm, ptr),
-                                   MIR_new_int_op(vm->ctx, 1)));
-
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_UMULOS, MIR_new_reg_op(vm->ctx, new_size),
-                                   generate_array_capacity_op(vm, ptr),
-                                   MIR_new_int_op(vm->ctx, size_data_type(element_data_type))));
-
-      generate_realloc_expression(vm, generate_array_data_op(vm, ptr),
-                                  generate_array_data_op(vm, ptr),
-                                  MIR_new_reg_op(vm->ctx, new_size));
-
-      MIR_append_insn(vm->ctx, vm->function, push_label);
-    }
-
-    {
-      MIR_reg_t array_ptr = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
-
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_ptr),
-                                   generate_array_data_op(vm, ptr)));
-
-      MIR_reg_t index = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
-
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, index),
-                                   generate_array_length_op(vm, ptr)));
-
-      MIR_append_insn(
-        vm->ctx, vm->function,
-        MIR_new_insn(vm->ctx, data_type_to_mov_type(element_data_type),
-                     MIR_new_mem_op(vm->ctx, data_type_to_sized_mir_type(element_data_type), 0,
-                                    array_ptr, index, size_data_type(element_data_type)),
-                     MIR_new_reg_op(vm->ctx, value)));
-
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_ADDS, generate_array_length_op(vm, ptr),
-                                   generate_array_length_op(vm, ptr), MIR_new_int_op(vm->ctx, 1)));
-    }
-
-    map_put_function(&vm->functions, name, function);
-
-    MIR_finish_func(vm->ctx);
-    MIR_set_curr_func(vm->ctx, previous_func);
-    vm->function = previous_function;
-  }
-
-  return function;
 }
 
 static Function generate_function_wrapper(CyVM* vm, MIR_func_t func, bool use_pointer)
@@ -917,21 +821,18 @@ static Function generate_function_wrapper(CyVM* vm, MIR_func_t func, bool use_po
   return (Function){ .func = function, .proto = proto };
 }
 
-static Function* generate_array_push_string_function(CyVM* vm, DataType data_type)
+static Function* generate_array_push_function(CyVM* vm, DataType data_type,
+                                              DataType element_data_type)
 {
-  const char* name = "array.pushString";
+  const char* name = data_type_to_sized_mir_type_string(vm, "array.push", element_data_type);
 
   Function* function = map_get_function(&vm->functions, name);
   if (!function)
   {
-    DataType element_data_type = DATA_TYPE(TYPE_CHAR);
-
     MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_VOID));
     MIR_var_t params[] = {
       { .name = "ptr", .size = 0, .type = data_type_to_sized_mir_type(data_type) },
-      { .name = "string_ptr",
-        .size = 0,
-        .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) }
+      { .name = "value", .size = 0, .type = data_type_to_sized_mir_type(element_data_type) }
     };
 
     MIR_item_t previous_function = vm->function;
@@ -948,76 +849,238 @@ static Function* generate_array_push_string_function(CyVM* vm, DataType data_typ
     vm->function = function->func;
 
     MIR_reg_t ptr = MIR_reg(vm->ctx, "ptr", vm->function->u.func);
-    MIR_reg_t string_ptr = MIR_reg(vm->ctx, "string_ptr", vm->function->u.func);
+    MIR_reg_t value = MIR_reg(vm->ctx, "value", vm->function->u.func);
+
+    MIR_reg_t array_ptr = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
+    MIR_append_insn(vm->ctx, vm->function,
+                    MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_ptr),
+                                 generate_array_data_op(vm, ptr)));
+
+    MIR_reg_t array_length = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
+    MIR_append_insn(vm->ctx, vm->function,
+                    MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_length),
+                                 generate_array_length_op(vm, ptr)));
+
+    MIR_reg_t array_capacity = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
+    MIR_append_insn(vm->ctx, vm->function,
+                    MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_capacity),
+                                 generate_array_capacity_op(vm, ptr)));
 
     {
+      MIR_label_t push_label = MIR_new_label(vm->ctx);
+      MIR_label_t update_label = MIR_new_label(vm->ctx);
+      MIR_label_t empty_label = MIR_new_label(vm->ctx);
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_UBLTS, MIR_new_label_op(vm->ctx, push_label),
+                                   MIR_new_reg_op(vm->ctx, array_length),
+                                   MIR_new_reg_op(vm->ctx, array_capacity)));
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_BEQS, MIR_new_label_op(vm->ctx, empty_label),
+                                   MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_int_op(vm->ctx, 0)));
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_LSH, MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_int_op(vm->ctx, 1)));
+
       MIR_reg_t new_size = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
       MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_ADDS, MIR_new_reg_op(vm->ctx, new_size),
-                                   generate_array_length_op(vm, ptr),
-                                   generate_string_length_op(vm, string_ptr)));
+                      MIR_new_insn(vm->ctx, MIR_UMULOS, MIR_new_reg_op(vm->ctx, new_size),
+                                   MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_int_op(vm->ctx, size_data_type(element_data_type))));
 
-      MIR_label_t push_label = MIR_new_label(vm->ctx);
-      MIR_label_t resize_label = MIR_new_label(vm->ctx);
+      generate_realloc_expression(vm, MIR_new_reg_op(vm->ctx, array_ptr),
+                                  MIR_new_reg_op(vm->ctx, array_ptr),
+                                  MIR_new_reg_op(vm->ctx, new_size));
 
       MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_UBGES, MIR_new_label_op(vm->ctx, resize_label),
-                                   MIR_new_reg_op(vm->ctx, new_size),
-                                   generate_array_capacity_op(vm, ptr)));
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_JMP, MIR_new_label_op(vm->ctx, push_label)));
+                      MIR_new_insn(vm->ctx, MIR_JMP, MIR_new_label_op(vm->ctx, update_label)));
 
-      MIR_append_insn(vm->ctx, vm->function, resize_label);
+      MIR_append_insn(vm->ctx, vm->function, empty_label);
+
+      uint64_t ARRAY_INITIAL_SIZE = 4;
+
+      if (data_type_is_pointer(element_data_type))
+        generate_malloc_expression(
+          vm, array_ptr,
+          MIR_new_int_op(vm->ctx, ARRAY_INITIAL_SIZE * size_data_type(element_data_type)));
+      else
+        generate_malloc_atomic_expression(
+          vm, array_ptr,
+          MIR_new_int_op(vm->ctx, ARRAY_INITIAL_SIZE * size_data_type(element_data_type)));
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_int_op(vm->ctx, ARRAY_INITIAL_SIZE)));
+
+      MIR_append_insn(vm->ctx, vm->function, update_label);
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_MOV, generate_array_data_op(vm, ptr),
+                                   MIR_new_reg_op(vm->ctx, array_ptr)));
 
       MIR_append_insn(vm->ctx, vm->function,
                       MIR_new_insn(vm->ctx, MIR_MOV, generate_array_capacity_op(vm, ptr),
-                                   MIR_new_reg_op(vm->ctx, new_size)));
-
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_UMULOS, generate_array_capacity_op(vm, ptr),
-                                   generate_array_capacity_op(vm, ptr),
-                                   MIR_new_int_op(vm->ctx, 2 * size_data_type(element_data_type))));
-
-      generate_realloc_expression(vm, generate_array_data_op(vm, ptr),
-                                  generate_array_data_op(vm, ptr),
-                                  generate_array_capacity_op(vm, ptr));
+                                   MIR_new_reg_op(vm->ctx, array_capacity)));
 
       MIR_append_insn(vm->ctx, vm->function, push_label);
     }
 
     {
-      MIR_reg_t dest_ptr = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
-      MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, dest_ptr),
-                                   generate_array_length_op(vm, ptr)));
+      MIR_append_insn(
+        vm->ctx, vm->function,
+        MIR_new_insn(vm->ctx, data_type_to_mov_type(element_data_type),
+                     MIR_new_mem_op(vm->ctx, data_type_to_sized_mir_type(element_data_type), 0,
+                                    array_ptr, array_length, size_data_type(element_data_type)),
+                     MIR_new_reg_op(vm->ctx, value)));
 
       MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_UMULO, MIR_new_reg_op(vm->ctx, dest_ptr),
-                                   MIR_new_reg_op(vm->ctx, dest_ptr),
-                                   MIR_new_int_op(vm->ctx, size_data_type(element_data_type))));
+                      MIR_new_insn(vm->ctx, MIR_ADDS, generate_array_length_op(vm, ptr),
+                                   MIR_new_reg_op(vm->ctx, array_length),
+                                   MIR_new_int_op(vm->ctx, 1)));
+    }
+
+    map_put_function(&vm->functions, name, function);
+
+    MIR_finish_func(vm->ctx);
+    MIR_set_curr_func(vm->ctx, previous_func);
+    vm->function = previous_function;
+  }
+
+  return function;
+}
+
+static Function* generate_array_push_string_function(CyVM* vm, DataType data_type)
+{
+  const char* name = "array.pushString";
+
+  Function* function = map_get_function(&vm->functions, name);
+  if (!function)
+  {
+    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_VOID));
+    MIR_var_t params[] = {
+      { .name = "ptr", .size = 0, .type = data_type_to_sized_mir_type(data_type) },
+      { .name = "value", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) }
+    };
+
+    MIR_item_t previous_function = vm->function;
+    MIR_func_t previous_func = MIR_get_curr_func(vm->ctx);
+    MIR_set_curr_func(vm->ctx, NULL);
+
+    function = ALLOC(Function);
+    function->proto =
+      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
+                        &return_type, sizeof(params) / sizeof_ptr(params), params);
+    function->func = MIR_new_func_arr(vm->ctx, name, return_type != MIR_T_UNDEF, &return_type,
+                                      sizeof(params) / sizeof_ptr(params), params);
+
+    vm->function = function->func;
+
+    MIR_reg_t ptr = MIR_reg(vm->ctx, "ptr", vm->function->u.func);
+    MIR_reg_t value = MIR_reg(vm->ctx, "value", vm->function->u.func);
+
+    MIR_reg_t array_ptr = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
+    MIR_append_insn(vm->ctx, vm->function,
+                    MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_ptr),
+                                 generate_array_data_op(vm, ptr)));
+
+    MIR_reg_t array_length = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
+    MIR_append_insn(vm->ctx, vm->function,
+                    MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_length),
+                                 generate_array_length_op(vm, ptr)));
+
+    MIR_reg_t array_capacity = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
+    MIR_append_insn(vm->ctx, vm->function,
+                    MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_capacity),
+                                 generate_array_capacity_op(vm, ptr)));
+
+    MIR_reg_t string_length = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
+    MIR_append_insn(vm->ctx, vm->function,
+                    MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, string_length),
+                                 generate_string_length_op(vm, value)));
+
+    MIR_reg_t needed_capacity = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
+    MIR_append_insn(vm->ctx, vm->function,
+                    MIR_new_insn(vm->ctx, MIR_ADDS, MIR_new_reg_op(vm->ctx, needed_capacity),
+                                 MIR_new_reg_op(vm->ctx, array_length),
+                                 MIR_new_reg_op(vm->ctx, string_length)));
+
+    {
+      MIR_label_t push_label = MIR_new_label(vm->ctx);
+      MIR_label_t update_label = MIR_new_label(vm->ctx);
+      MIR_label_t empty_label = MIR_new_label(vm->ctx);
 
       MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_ADD, MIR_new_reg_op(vm->ctx, dest_ptr),
-                                   MIR_new_reg_op(vm->ctx, dest_ptr),
-                                   generate_array_data_op(vm, ptr)));
+                      MIR_new_insn(vm->ctx, MIR_UBLES, MIR_new_label_op(vm->ctx, push_label),
+                                   MIR_new_reg_op(vm->ctx, needed_capacity),
+                                   MIR_new_reg_op(vm->ctx, array_capacity)));
 
-      MIR_reg_t source_ptr = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
       MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_ADD, MIR_new_reg_op(vm->ctx, source_ptr),
-                                   MIR_new_reg_op(vm->ctx, string_ptr),
+                      MIR_new_insn(vm->ctx, MIR_BF, MIR_new_label_op(vm->ctx, empty_label),
+                                   MIR_new_reg_op(vm->ctx, array_capacity)));
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_LSH, MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_int_op(vm->ctx, 1)));
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_ADD, MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_reg_op(vm->ctx, string_length)));
+
+      generate_realloc_expression(vm, MIR_new_reg_op(vm->ctx, array_ptr),
+                                  MIR_new_reg_op(vm->ctx, array_ptr),
+                                  MIR_new_reg_op(vm->ctx, array_capacity));
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_JMP, MIR_new_label_op(vm->ctx, update_label)));
+
+      MIR_append_insn(vm->ctx, vm->function, empty_label);
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_MOV, MIR_new_reg_op(vm->ctx, array_capacity),
+                                   MIR_new_reg_op(vm->ctx, string_length)));
+
+      generate_malloc_atomic_expression(vm, array_ptr, MIR_new_reg_op(vm->ctx, array_capacity));
+
+      MIR_append_insn(vm->ctx, vm->function, update_label);
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_MOV, generate_array_data_op(vm, ptr),
+                                   MIR_new_reg_op(vm->ctx, array_ptr)));
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_MOV, generate_array_capacity_op(vm, ptr),
+                                   MIR_new_reg_op(vm->ctx, array_capacity)));
+
+      MIR_append_insn(vm->ctx, vm->function, push_label);
+    }
+
+    {
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_ADD, MIR_new_reg_op(vm->ctx, value),
+                                   MIR_new_reg_op(vm->ctx, value),
                                    MIR_new_int_op(vm->ctx, sizeof(unsigned int))));
+
+      MIR_append_insn(vm->ctx, vm->function,
+                      MIR_new_insn(vm->ctx, MIR_ADD, MIR_new_reg_op(vm->ctx, array_ptr),
+                                   MIR_new_reg_op(vm->ctx, array_ptr),
+                                   MIR_new_reg_op(vm->ctx, array_length)));
 
       MIR_append_insn(vm->ctx, vm->function,
                       MIR_new_call_insn(vm->ctx, 5, MIR_new_ref_op(vm->ctx, vm->memcpy.proto),
                                         MIR_new_ref_op(vm->ctx, vm->memcpy.func),
-                                        MIR_new_reg_op(vm->ctx, dest_ptr),
-                                        MIR_new_reg_op(vm->ctx, source_ptr),
-                                        generate_string_length_op(vm, string_ptr)));
+                                        MIR_new_reg_op(vm->ctx, array_ptr),
+                                        MIR_new_reg_op(vm->ctx, value),
+                                        MIR_new_reg_op(vm->ctx, string_length)));
 
       MIR_append_insn(vm->ctx, vm->function,
-                      MIR_new_insn(vm->ctx, MIR_ADDS, generate_array_length_op(vm, ptr),
-                                   generate_array_length_op(vm, ptr),
-                                   generate_string_length_op(vm, string_ptr)));
+                      MIR_new_insn(vm->ctx, MIR_MOV, generate_array_length_op(vm, ptr),
+                                   MIR_new_reg_op(vm->ctx, needed_capacity)));
     }
 
     map_put_function(&vm->functions, name, function);
@@ -1032,13 +1095,12 @@ static Function* generate_array_push_string_function(CyVM* vm, DataType data_typ
 
 static Function* generate_array_pop_function(CyVM* vm, DataType data_type)
 {
-  const char* name = memory_sprintf("array.pop.%s", data_type_to_string(data_type));
+  DataType element_data_type = array_data_type_element(data_type);
+  const char* name = data_type_to_sized_mir_type_string(vm, "array.pop", element_data_type);
 
   Function* function = map_get_function(&vm->functions, name);
   if (!function)
   {
-    DataType element_data_type = array_data_type_element(data_type);
-
     MIR_type_t return_type = data_type_to_sized_mir_type(element_data_type);
     MIR_var_t params[] = {
       { .name = "ptr", .size = 0, .type = data_type_to_sized_mir_type(data_type) }
@@ -1233,13 +1295,12 @@ static Function* generate_array_clear_function(CyVM* vm, DataType data_type)
 
 static Function* generate_array_remove_function(CyVM* vm, DataType data_type)
 {
-  const char* name = memory_sprintf("array.remove.%s", data_type_to_string(data_type));
+  DataType element_data_type = array_data_type_element(data_type);
+  const char* name = data_type_to_sized_mir_type_string(vm, "array.remove", element_data_type);
 
   Function* function = map_get_function(&vm->functions, name);
   if (!function)
   {
-    DataType element_data_type = array_data_type_element(data_type);
-
     MIR_type_t return_type = data_type_to_sized_mir_type(element_data_type);
     MIR_var_t params[] = {
       { .name = "ptr", .size = 0, .type = data_type_to_sized_mir_type(data_type) },
@@ -1908,7 +1969,7 @@ static int string_hash(CyString* n)
 {
   uint32_t hash = 0x811c9dc5;
 
-  for (int i = 0; i < n->size; i++)
+  for (int i = 0; i < n->length; i++)
   {
     hash ^= n->data[i];
     hash *= 0x01000193;
@@ -1917,41 +1978,16 @@ static int string_hash(CyString* n)
   return hash;
 }
 
-static Function* generate_string_hash_function(CyVM* vm)
-{
-  const char* name = "string.hash";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_INTEGER));
-    MIR_var_t params[] = {
-      { .name = "n", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_hash);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static int string_index_of(CyString* haystack, CyString* needle)
 {
-  if (needle->size == 0)
+  if (needle->length == 0)
     return 0;
 
-  for (int i = 0; i <= haystack->size - needle->size; i++)
+  for (int i = 0; i <= haystack->length - needle->length; i++)
   {
     bool match = true;
 
-    for (int j = 0; j < needle->size; j++)
+    for (int j = 0; j < needle->length; j++)
     {
       if (haystack->data[i + j] != needle->data[j])
       {
@@ -1967,46 +2003,18 @@ static int string_index_of(CyString* haystack, CyString* needle)
   return -1;
 }
 
-static Function* generate_string_index_of_function(CyVM* vm)
-{
-  const char* name = "string.index_of";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_INTEGER));
-    MIR_var_t params[] = {
-      { .name = "haystack",
-        .size = 0,
-        .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-      { .name = "needle", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_index_of);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static int string_count(CyString* haystack, CyString* needle)
 {
-  if (needle->size == 0)
-    return haystack->size + 1;
+  if (needle->length == 0)
+    return haystack->length + 1;
 
   int count = 0;
 
-  for (int i = 0; i <= haystack->size - needle->size; i++)
+  for (int i = 0; i <= haystack->length - needle->length; i++)
   {
     bool match = true;
 
-    for (int j = 0; j < needle->size; j++)
+    for (int j = 0; j < needle->length; j++)
     {
       if (haystack->data[i + j] != needle->data[j])
       {
@@ -2018,39 +2026,11 @@ static int string_count(CyString* haystack, CyString* needle)
     if (match)
     {
       count++;
-      i += needle->size - 1;
+      i += needle->length - 1;
     }
   }
 
   return count;
-}
-
-static Function* generate_string_count_function(CyVM* vm)
-{
-  const char* name = "string.count";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_INTEGER));
-    MIR_var_t params[] = {
-      { .name = "haystack",
-        .size = 0,
-        .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-      { .name = "needle", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_count);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
 }
 
 static CyString* string_replace(CyString* input, CyString* old, CyString* new)
@@ -2062,21 +2042,21 @@ static CyString* string_replace(CyString* input, CyString* old, CyString* new)
   if (count == 0)
     return input;
 
-  int size = input->size + count * (new->size - old->size);
+  int length = input->length + count * (new->length - old->length);
 
-  CyString* result = GC_malloc_atomic(sizeof(CyString) + size + 1);
-  result->size = size;
-  result->data[size] = '\0';
+  CyString* result = GC_malloc_atomic(sizeof(CyString) + length + 1);
+  result->length = length;
+  result->data[length] = '\0';
 
-  if (old->size > 0)
+  if (old->length > 0)
   {
-    for (int i = 0, k = 0; i < input->size;)
+    for (int i = 0, k = 0; i < input->length;)
     {
       bool match = true;
 
-      for (int j = 0; j < old->size; j++)
+      for (int j = 0; j < old->length; j++)
       {
-        if (i + j >= input->size || input->data[i + j] != old->data[j])
+        if (i + j >= input->length || input->data[i + j] != old->data[j])
         {
           match = false;
           break;
@@ -2085,11 +2065,11 @@ static CyString* string_replace(CyString* input, CyString* old, CyString* new)
 
       if (match)
       {
-        for (int j = 0; j < new->size; j++)
+        for (int j = 0; j < new->length; j++)
           result->data[k + j] = new->data[j];
 
-        i += old->size;
-        k += new->size;
+        i += old->length;
+        k += new->length;
       }
       else
       {
@@ -2102,14 +2082,14 @@ static CyString* string_replace(CyString* input, CyString* old, CyString* new)
   }
   else
   {
-    for (int i = 0, k = 0; i <= input->size;)
+    for (int i = 0, k = 0; i <= input->length;)
     {
-      for (int j = 0; j < new->size; j++)
+      for (int j = 0; j < new->length; j++)
         result->data[k + j] = new->data[j];
 
-      if (i < input->size)
+      if (i < input->length)
       {
-        k += new->size;
+        k += new->length;
         result->data[k] = input->data[i];
       }
 
@@ -2121,52 +2101,25 @@ static CyString* string_replace(CyString* input, CyString* old, CyString* new)
   return result;
 }
 
-static Function* generate_string_replace_function(CyVM* vm)
-{
-  const char* name = "string.replace";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING));
-    MIR_var_t params[] = {
-      { .name = "input", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-      { .name = "old", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-      { .name = "new", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_replace);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static CyString* string_trim(CyString* input)
 {
-  if (!input->size)
+  if (!input->length)
     return input;
 
   int start = 0;
-  int end = input->size - 1;
+  int end = input->length - 1;
 
-  while (start < input->size && isspace(input->data[start]))
+  while (start < input->length && isspace(input->data[start]))
     start++;
 
   while (end >= start && isspace(input->data[end]))
     end--;
 
-  int size = end - start + 1;
+  int length = end - start + 1;
 
-  CyString* result = GC_malloc_atomic(sizeof(CyString) + size + 1);
-  result->size = size;
-  result->data[size] = '\0';
+  CyString* result = GC_malloc_atomic(sizeof(CyString) + length + 1);
+  result->length = length;
+  result->data[length] = '\0';
 
   for (int i = start, j = 0; i <= end; i++, j++)
     result->data[j] = input->data[i];
@@ -2174,40 +2127,15 @@ static CyString* string_trim(CyString* input)
   return result;
 }
 
-static Function* generate_string_trim_function(CyVM* vm)
-{
-  const char* name = "string.trim";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING));
-    MIR_var_t params[] = {
-      { .name = "input", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_trim);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static int string_starts_with(CyString* input, CyString* target)
 {
-  if (target->size == 0)
+  if (target->length == 0)
     return true;
 
-  if (input->size < target->size)
+  if (input->length < target->length)
     return false;
 
-  for (int i = 0; i < target->size; i++)
+  for (int i = 0; i < target->length; i++)
   {
     if (input->data[i] != target->data[i])
       return false;
@@ -2216,73 +2144,21 @@ static int string_starts_with(CyString* input, CyString* target)
   return true;
 }
 
-static Function* generate_string_starts_with_function(CyVM* vm)
-{
-  const char* name = "string.starts_with";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_BOOL));
-    MIR_var_t params[] = {
-      { .name = "input", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-      { .name = "target", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_starts_with);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static int string_ends_with(CyString* input, CyString* target)
 {
-  if (target->size == 0)
+  if (target->length == 0)
     return true;
 
-  if (input->size < target->size)
+  if (input->length < target->length)
     return false;
 
-  for (int i = 0; i < target->size; i++)
+  for (int i = 0; i < target->length; i++)
   {
-    if (input->data[input->size - 1 - i] != target->data[target->size - 1 - i])
+    if (input->data[input->length - 1 - i] != target->data[target->length - 1 - i])
       return false;
   }
 
   return true;
-}
-
-static Function* generate_string_ends_with_function(CyVM* vm)
-{
-  const char* name = "string.ends_with";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_BOOL));
-    MIR_var_t params[] = {
-      { .name = "input", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-      { .name = "target", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_ends_with);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
 }
 
 static int string_contains(CyString* input, CyString* target)
@@ -2290,47 +2166,21 @@ static int string_contains(CyString* input, CyString* target)
   return string_index_of(input, target) != -1;
 }
 
-static Function* generate_string_contains_function(CyVM* vm)
-{
-  const char* name = "string.contains";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_BOOL));
-    MIR_var_t params[] = {
-      { .name = "input", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-      { .name = "target", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_contains);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static CyArray* string_split(CyString* input, CyString* delim)
 {
-  if (delim->size == 0)
+  if (delim->length == 0)
   {
     CyArray* result = GC_malloc(sizeof(CyArray));
-    result->size = input->size;
-    result->capacity = input->size;
-    result->data = GC_malloc(sizeof(CyString*) * input->size);
+    result->length = input->length;
+    result->capacity = input->length;
+    result->data = GC_malloc(sizeof(CyString*) * input->length);
 
     CyString** data = result->data;
 
-    for (int i = 0; i < input->size; i++)
+    for (int i = 0; i < input->length; i++)
     {
       CyString* item = GC_malloc_atomic(sizeof(CyString) + 1 + 1);
-      item->size = 1;
+      item->length = 1;
       item->data[0] = input->data[i];
       item->data[1] = '\0';
 
@@ -2345,7 +2195,7 @@ static CyArray* string_split(CyString* input, CyString* delim)
     int count = string_count(input, delim) + 1;
 
     CyArray* result = GC_malloc(sizeof(CyArray));
-    result->size = count;
+    result->length = count;
     result->capacity = count;
     result->data = GC_malloc(sizeof(CyString*) * count);
 
@@ -2354,11 +2204,11 @@ static CyArray* string_split(CyString* input, CyString* delim)
     int current = 0;
     int previous = 0;
 
-    while (current <= input->size - delim->size)
+    while (current <= input->length - delim->length)
     {
       bool match = true;
 
-      for (int j = 0; j < delim->size; j++)
+      for (int j = 0; j < delim->length; j++)
       {
         if (input->data[current + j] != delim->data[j])
         {
@@ -2369,17 +2219,17 @@ static CyArray* string_split(CyString* input, CyString* delim)
 
       if (match)
       {
-        const int size = current - previous;
+        const int length = current - previous;
 
-        CyString* item = GC_malloc_atomic(sizeof(CyString) + size + 1);
-        item->size = size;
-        item->data[size] = '\0';
-        memcpy(item->data, input->data + previous, size);
+        CyString* item = GC_malloc_atomic(sizeof(CyString) + length + 1);
+        item->length = length;
+        item->data[length] = '\0';
+        memcpy(item->data, input->data + previous, length);
 
         *data = item;
         data += 1;
 
-        current += delim->size;
+        current += delim->length;
         previous = current;
       }
       else
@@ -2388,12 +2238,12 @@ static CyArray* string_split(CyString* input, CyString* delim)
       }
     }
 
-    const int size = input->size - previous;
+    const int length = input->length - previous;
 
-    CyString* item = GC_malloc_atomic(sizeof(CyString) + size + 1);
-    item->size = size;
-    item->data[size] = '\0';
-    memcpy(item->data, input->data + previous, size);
+    CyString* item = GC_malloc_atomic(sizeof(CyString) + length + 1);
+    item->length = length;
+    item->data[length] = '\0';
+    memcpy(item->data, input->data + previous, length);
 
     *data = item;
     data += 1;
@@ -2402,146 +2252,69 @@ static CyArray* string_split(CyString* input, CyString* delim)
   }
 }
 
-static Function* generate_string_split_function(CyVM* vm, DataType return_data_type)
-{
-  const char* name = "string.split";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(return_data_type);
-    MIR_var_t params[] = {
-      { .name = "input", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-      { .name = "delim", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_split);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static CyString* string_join(CyArray* input, CyString* delim)
 {
-  if (input->size == 0)
+  if (input->length == 0)
   {
     CyString* result = GC_malloc_atomic(sizeof(CyString) + 1);
-    result->size = 0;
-    result->data[result->size] = '\0';
+    result->length = 0;
+    result->data[result->length] = '\0';
 
     return result;
   }
 
   CyString** data = (CyString**)input->data;
 
-  int size = delim->size * (input->size - 1);
-  for (int i = 0; i < input->size; i++)
-    size += data[i]->size;
+  int length = delim->length * (input->length - 1);
+  for (int i = 0; i < input->length; i++)
+    length += data[i]->length;
 
-  CyString* result = GC_malloc_atomic(sizeof(CyString) + size + 1);
-  result->size = size;
-  result->data[size] = '\0';
+  CyString* result = GC_malloc_atomic(sizeof(CyString) + length + 1);
+  result->length = length;
+  result->data[length] = '\0';
 
-  for (int i = 0, k = 0; i < input->size; i++)
+  for (int i = 0, k = 0; i < input->length; i++)
   {
     CyString* item = data[i];
-    memcpy((char*)result->data + k, item->data, item->size);
+    memcpy((char*)result->data + k, item->data, item->length);
 
-    k += item->size;
+    k += item->length;
 
-    if (i != input->size - 1)
+    if (i != input->length - 1)
     {
-      memcpy((char*)result->data + k, delim->data, delim->size);
+      memcpy((char*)result->data + k, delim->data, delim->length);
 
-      k += delim->size;
+      k += delim->length;
     }
   }
 
   return result;
 }
 
-static Function* generate_string_join_function(CyVM* vm, DataType array_data_type)
-{
-  const char* name = "string.join";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING));
-    MIR_var_t params[] = {
-      { .name = "input", .size = 0, .type = data_type_to_sized_mir_type(array_data_type) },
-      { .name = "delim", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_join);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static CyArray* string_to_array(CyString* input)
 {
   CyArray* result = GC_malloc(sizeof(CyArray));
-  result->size = input->size;
-  result->capacity = input->size;
-  result->data = GC_malloc_atomic(sizeof(char) * input->size);
+  result->length = input->length;
+  result->capacity = input->length;
+  result->data = GC_malloc_atomic(sizeof(char) * input->length);
 
-  memcpy(result->data, input->data, input->size);
+  memcpy(result->data, input->data, input->length);
 
   return result;
 }
 
-static Function* generate_string_to_array_function(CyVM* vm, DataType return_data_type)
-{
-  const char* name = "string.to_array";
-
-  Function* function = map_get_function(&vm->functions, name);
-  if (!function)
-  {
-    MIR_type_t return_type = data_type_to_sized_mir_type(return_data_type);
-    MIR_var_t params[] = {
-      { .name = "input", .size = 0, .type = data_type_to_sized_mir_type(DATA_TYPE(TYPE_STRING)) },
-    };
-
-    function = ALLOC(Function);
-    function->proto =
-      MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
-                        &return_type, sizeof(params) / sizeof_ptr(params), params);
-    function->func = MIR_new_import(vm->ctx, name);
-
-    MIR_load_external(vm->ctx, name, (uintptr_t)string_to_array);
-    map_put_function(&vm->functions, name, function);
-  }
-
-  return function;
-}
-
 static CyString* string_pad(CyString* input, int pad)
 {
-  const int size = pad + input->size;
+  const int length = pad + input->length;
 
-  CyString* result = GC_malloc_atomic(sizeof(CyString) + size + 1);
-  result->size = size;
-  result->data[size] = '\0';
+  CyString* result = GC_malloc_atomic(sizeof(CyString) + length + 1);
+  result->length = length;
+  result->data[length] = '\0';
 
   for (int i = 0; i < pad; i++)
     result->data[i] = ' ';
 
-  for (int i = 0; i < input->size; i++)
+  for (int i = 0; i < input->length; i++)
     result->data[pad + i] = input->data[i];
 
   return result;
@@ -2798,6 +2571,48 @@ static bool generate_function_internal_intrinsic(CyVM* vm, MIR_reg_t dest, CallE
   return false;
 }
 
+static Function* generate_imported_function_internal(CyVM* vm, DataType data_type, uintptr_t addr)
+{
+  if (data_type.type == TYPE_FUNCTION_INTERNAL)
+  {
+    const char* name = data_type.function_internal.name;
+    Function* function = map_get_function(&vm->functions, name);
+
+    if (!function)
+    {
+      MIR_type_t return_type =
+        data_type_to_sized_mir_type(*data_type.function_internal.return_type);
+
+      ArrayMIR_var_t params;
+      array_init(&params);
+
+      DataType parameter_data_type;
+      array_foreach(&data_type.function_internal.parameter_types, parameter_data_type)
+      {
+        MIR_var_t param;
+        param.name = memory_sprintf("n%d", _i);
+        param.size = 0;
+        param.type = data_type_to_sized_mir_type(parameter_data_type);
+
+        array_add(&params, param);
+      }
+
+      function = ALLOC(Function);
+      function->proto =
+        MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", name), return_type != MIR_T_UNDEF,
+                          &return_type, params.size, params.elems);
+      function->func = MIR_new_import(vm->ctx, name);
+
+      MIR_load_external(vm->ctx, name, addr);
+      map_put_function(&vm->functions, name, function);
+    }
+
+    return function;
+  }
+
+  UNREACHABLE("Unexpected data type for generate function internal");
+}
+
 static Function* generate_function_internal(CyVM* vm, DataType data_type)
 {
   assert(data_type.type == TYPE_FUNCTION_INTERNAL);
@@ -2815,6 +2630,7 @@ static Function* generate_function_internal(CyVM* vm, DataType data_type)
 
   else if (strcmp(name, "panic") == 0)
     return generate_panic_function(vm);
+
   else if (strcmp(name, "array.push") == 0)
     return generate_array_push_function(vm,
                                         array_at(&data_type.function_internal.parameter_types, 0),
@@ -2837,35 +2653,36 @@ static Function* generate_function_internal(CyVM* vm, DataType data_type)
   else if (strcmp(name, "array.reserve") == 0)
     return generate_array_reserve_function(
       vm, array_at(&data_type.function_internal.parameter_types, 0));
+
   else if (strcmp(name, "int.hash") == 0)
     return generate_int_hash_function(vm);
   else if (strcmp(name, "float.hash") == 0)
     return generate_float_hash_function(vm);
   else if (strcmp(name, "float.sqrt") == 0)
     return generate_float_sqrt_function(vm);
+
   else if (strcmp(name, "string.hash") == 0)
-    return generate_string_hash_function(vm);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_hash);
   else if (strcmp(name, "string.index_of") == 0)
-    return generate_string_index_of_function(vm);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_index_of);
   else if (strcmp(name, "string.count") == 0)
-    return generate_string_count_function(vm);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_count);
   else if (strcmp(name, "string.replace") == 0)
-    return generate_string_replace_function(vm);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_replace);
   else if (strcmp(name, "string.trim") == 0)
-    return generate_string_trim_function(vm);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_trim);
   else if (strcmp(name, "string.starts_with") == 0)
-    return generate_string_starts_with_function(vm);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_starts_with);
   else if (strcmp(name, "string.ends_with") == 0)
-    return generate_string_ends_with_function(vm);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_ends_with);
   else if (strcmp(name, "string.contains") == 0)
-    return generate_string_contains_function(vm);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_contains);
   else if (strcmp(name, "string.split") == 0)
-    return generate_string_split_function(vm, *data_type.function_internal.return_type);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_split);
   else if (strcmp(name, "string.join") == 0)
-    return generate_string_join_function(vm,
-                                         array_at(&data_type.function_internal.parameter_types, 0));
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_join);
   else if (strcmp(name, "string.to_array") == 0)
-    return generate_string_to_array_function(vm, *data_type.function_internal.return_type);
+    return generate_imported_function_internal(vm, data_type, (uintptr_t)string_to_array);
   else
     UNREACHABLE("Unexpected internal function");
 }
@@ -3675,8 +3492,13 @@ static Function* generate_string_object_cast_function(CyVM* vm, Token token, Dat
   Function* function = map_get_function(&vm->functions, name);
   if (!function)
   {
+    DataType any_data_type = DATA_TYPE(TYPE_ANY);
+    any_data_type.any = ALLOC(AnyStmt);
+    any_data_type.any->name = TOKEN_EMPTY();
+    any_data_type.any->name.lexeme = "any";
+
     unsigned char list_count = 1;
-    DataType list_element_data_type = DATA_TYPE(TYPE_ANY);
+    DataType list_element_data_type = any_data_type;
     DataType list_data_type = DATA_TYPE(TYPE_ARRAY);
     list_data_type.array.count = &list_count;
     list_data_type.array.data_type = &list_element_data_type;
@@ -4108,7 +3930,7 @@ static void generate_string_cast(CyVM* vm, Token token, MIR_reg_t dest, MIR_reg_
   }
 }
 
-static void generate_any_to_type_cast(CyVM* vm, MIR_reg_t dest, MIR_reg_t expr,
+static void generate_any_to_type_cast(CyVM* vm, MIR_reg_t dest, MIR_reg_t expr, AnyStmt* any,
                                       DataType to_data_type, Token to_token)
 {
   MIR_label_t ok_label = MIR_new_label(vm->ctx);
@@ -4122,7 +3944,7 @@ static void generate_any_to_type_cast(CyVM* vm, MIR_reg_t dest, MIR_reg_t expr,
   MIR_append_insn(vm->ctx, vm->function,
                   MIR_new_insn(vm->ctx, MIR_BEQ, MIR_new_label_op(vm->ctx, ok_label),
                                MIR_new_reg_op(vm->ctx, id),
-                               MIR_new_int_op(vm->ctx, data_type_to_typeid(vm, to_data_type))));
+                               MIR_new_int_op(vm->ctx, any_type_id(any, to_data_type))));
 
   generate_panic(vm, "Invalid type cast.", to_token);
 
@@ -4137,7 +3959,7 @@ static void generate_any_to_type_cast(CyVM* vm, MIR_reg_t dest, MIR_reg_t expr,
                                MIR_new_reg_op(vm->ctx, dest), MIR_new_reg_op(vm->ctx, expr)));
 }
 
-static void generate_type_to_any_cast(CyVM* vm, MIR_reg_t dest, MIR_reg_t expr,
+static void generate_type_to_any_cast(CyVM* vm, MIR_reg_t dest, MIR_reg_t expr, AnyStmt* any,
                                       DataType from_data_type)
 {
   if (from_data_type.type == TYPE_FLOAT)
@@ -4150,7 +3972,7 @@ static void generate_type_to_any_cast(CyVM* vm, MIR_reg_t dest, MIR_reg_t expr,
     expr = bits;
   }
 
-  uint64_t id = data_type_to_typeid(vm, from_data_type) << 48;
+  uint64_t id = any_type_id(any, from_data_type) << 48;
 
   MIR_append_insn(vm->ctx, vm->function,
                   MIR_new_insn(vm->ctx, MIR_AND, MIR_new_reg_op(vm->ctx, expr),
@@ -4266,7 +4088,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
     }
 
     case TYPE_ANY:
-      generate_any_to_type_cast(vm, dest, expr, expression->to_data_type, expression->type.token);
+      generate_any_to_type_cast(vm, dest, expr, expression->from_data_type.any,
+                                expression->to_data_type, expression->type.token);
       return;
 
     default:
@@ -4284,7 +4107,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
                                    MIR_new_reg_op(vm->ctx, expr)));
       return;
     case TYPE_ANY:
-      generate_any_to_type_cast(vm, dest, expr, expression->to_data_type, expression->type.token);
+      generate_any_to_type_cast(vm, dest, expr, expression->from_data_type.any,
+                                expression->to_data_type, expression->type.token);
       return;
 
     default:
@@ -4301,7 +4125,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
                                    MIR_new_reg_op(vm->ctx, expr), MIR_new_int_op(vm->ctx, 0xFF)));
       return;
     case TYPE_ANY:
-      generate_any_to_type_cast(vm, dest, expr, expression->to_data_type, expression->type.token);
+      generate_any_to_type_cast(vm, dest, expr, expression->from_data_type.any,
+                                expression->to_data_type, expression->type.token);
       return;
 
     default:
@@ -4324,7 +4149,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
                                    MIR_new_reg_op(vm->ctx, expr)));
       return;
     case TYPE_ANY:
-      generate_any_to_type_cast(vm, dest, expr, expression->to_data_type, expression->type.token);
+      generate_any_to_type_cast(vm, dest, expr, expression->from_data_type.any,
+                                expression->to_data_type, expression->type.token);
       return;
 
     default:
@@ -4363,7 +4189,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
     case TYPE_FUNCTION_POINTER:
       if (!expression->implicit && expression->from_data_type.type == TYPE_ANY)
       {
-        generate_any_to_type_cast(vm, dest, expr, expression->to_data_type, expression->type.token);
+        generate_any_to_type_cast(vm, dest, expr, expression->from_data_type.any,
+                                  expression->to_data_type, expression->type.token);
         return;
       }
 
@@ -4391,7 +4218,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
     case TYPE_FUNCTION_MEMBER:
     case TYPE_FUNCTION_INTERNAL:
     case TYPE_FUNCTION_POINTER:
-      generate_type_to_any_cast(vm, dest, expr, expression->from_data_type);
+      generate_type_to_any_cast(vm, dest, expr, expression->to_data_type.any,
+                                expression->from_data_type);
       return;
 
     case TYPE_NULL:
@@ -4409,7 +4237,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
     switch (expression->from_data_type.type)
     {
     case TYPE_ANY:
-      generate_any_to_type_cast(vm, dest, expr, expression->to_data_type, expression->type.token);
+      generate_any_to_type_cast(vm, dest, expr, expression->from_data_type.any,
+                                expression->to_data_type, expression->type.token);
       return;
 
     default:
@@ -4421,7 +4250,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
     switch (expression->from_data_type.type)
     {
     case TYPE_ANY:
-      generate_any_to_type_cast(vm, dest, expr, expression->to_data_type, expression->type.token);
+      generate_any_to_type_cast(vm, dest, expr, expression->from_data_type.any,
+                                expression->to_data_type, expression->type.token);
       return;
 
     case TYPE_NULL:
@@ -4446,7 +4276,8 @@ static void generate_cast_expression(CyVM* vm, MIR_reg_t dest, CastExpr* express
       generate_default_initialization(vm, dest, expression->to_data_type);
       return;
     case TYPE_ANY:
-      generate_any_to_type_cast(vm, dest, expr, expression->to_data_type, expression->type.token);
+      generate_any_to_type_cast(vm, dest, expr, expression->from_data_type.any,
+                                expression->to_data_type, expression->type.token);
       return;
 
     default:
@@ -4974,23 +4805,23 @@ static void generate_array_expression(CyVM* vm, MIR_reg_t dest, LiteralArrayExpr
 
 static void generate_is_expression(CyVM* vm, MIR_reg_t dest, IsExpr* expression)
 {
+  assert(expression->expr_data_type.type == TYPE_ANY);
+
+  generate_expression(vm, dest, expression->expr);
+
   if (expression->is_data_type.type == TYPE_ANY)
   {
-    generate_expression(vm, dest, expression->expr);
-
     MIR_append_insn(vm->ctx, vm->function,
                     MIR_new_insn(vm->ctx, MIR_NE, MIR_new_reg_op(vm->ctx, dest),
                                  MIR_new_reg_op(vm->ctx, dest), MIR_new_int_op(vm->ctx, 0)));
     return;
   }
 
-  generate_expression(vm, dest, expression->expr);
-
   MIR_append_insn(vm->ctx, vm->function,
                   MIR_new_insn(vm->ctx, MIR_URSH, MIR_new_reg_op(vm->ctx, dest),
                                MIR_new_reg_op(vm->ctx, dest), MIR_new_int_op(vm->ctx, 48)));
 
-  uint64_t id = data_type_to_typeid(vm, expression->is_data_type);
+  uint64_t id = any_type_id(expression->expr_data_type.any, expression->is_data_type);
   MIR_append_insn(vm->ctx, vm->function,
                   MIR_new_insn(vm->ctx, MIR_EQ, MIR_new_reg_op(vm->ctx, dest),
                                MIR_new_reg_op(vm->ctx, dest), MIR_new_int_op(vm->ctx, id)));
@@ -5158,7 +4989,7 @@ static void generate_match_statement(CyVM* vm, MatchStmt* statement)
       array_foreach(&statement->match_bodies, body)
       {
         DataType data_type = statement->match_types.elems[_i]->data_type;
-        uint64_t id = data_type_to_typeid(vm, data_type);
+        uint64_t id = any_type_id(statement->data_type.any, data_type);
 
         if (id < minimum_id)
           minimum_id = id;
@@ -5178,7 +5009,7 @@ static void generate_match_statement(CyVM* vm, MatchStmt* statement)
       array_foreach(&statement->match_bodies, body)
       {
         DataType data_type = statement->match_types.elems[_i]->data_type;
-        uint64_t id = data_type_to_typeid(vm, data_type);
+        uint64_t id = any_type_id(statement->data_type.any, data_type);
 
         labels.elems[id - minimum_id] = MIR_new_label(vm->ctx);
       }
@@ -5221,7 +5052,7 @@ static void generate_match_statement(CyVM* vm, MatchStmt* statement)
       {
         VarStmt* variable_statement = statement->match_types.elems[_i];
         DataType data_type = variable_statement->data_type;
-        uint64_t id = data_type_to_typeid(vm, data_type);
+        uint64_t id = any_type_id(statement->data_type.any, data_type);
 
         MIR_append_insn(vm->ctx, vm->function, labels.elems[id - minimum_id]);
         MIR_append_insn(vm->ctx, vm->function,
@@ -5566,6 +5397,7 @@ static void generate_statement(CyVM* vm, Stmt* statement)
     return;
   case STMT_IMPORT:
   case STMT_ALIAS:
+  case STMT_ANY:
     return;
   }
 
