@@ -1549,7 +1549,7 @@ fn request(mut req: Request, context: &mut Context, scripts: &mut HashMap<String
                 mappings: context.mappings.clone(),
                 imports: context.imports.clone(),
                 functions: Functions {
-                    map_init: std::mem::transmute(cyth_get_function_unsafe(vm, c"Map<string, JsonValue>".as_ptr())),
+                    map_init: std::mem::transmute(cyth_get_function_unsafe(vm, c"Map<string, JsonValue>()".as_ptr())),
                     map_set: std::mem::transmute(cyth_get_function_unsafe(vm, c"Map<string, JsonValue>.__set__.void(string, JsonValue)".as_ptr())),
                 }.into(),
             };

@@ -10,7 +10,6 @@ fn main() {
         .include("vendor/cyth/third_party/mir")
         .include("vendor/cyth/third_party/bdwgc/include")
         .file("vendor/cyth/src/checker.c")
-        .file("vendor/cyth/src/environment.c")
         .file("vendor/cyth/src/lexer.c")
         .file("vendor/cyth/src/jit.c")
         .file("vendor/cyth/src/map.c")

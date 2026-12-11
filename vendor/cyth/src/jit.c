@@ -4313,14 +4313,18 @@ static void generate_variable_expression(CyVM* vm, MIR_reg_t dest, VarExpr* expr
   Scope scope = expression->variable->scope;
   switch (scope)
   {
-  case SCOPE_LOCAL: {
+  case SCOPE_LOCAL:
+  case SCOPE_THIS: {
+    MIR_reg_t reg = scope == SCOPE_THIS ? MIR_reg(vm->ctx, "this.0", vm->function->u.func)
+                                        : expression->variable->reg;
+
     MIR_append_insn(vm->ctx, vm->function,
                     MIR_new_insn(vm->ctx, data_type_to_mov_type(expression->data_type),
-                                 MIR_new_reg_op(vm->ctx, dest),
-                                 MIR_new_reg_op(vm->ctx, expression->variable->reg)));
+                                 MIR_new_reg_op(vm->ctx, dest), MIR_new_reg_op(vm->ctx, reg)));
 
     return;
   }
+
   case SCOPE_GLOBAL: {
     MIR_reg_t ptr = _MIR_new_temp_reg(vm->ctx, MIR_T_I64, vm->function->u.func);
     MIR_append_insn(vm->ctx, vm->function,
@@ -4333,6 +4337,7 @@ static void generate_variable_expression(CyVM* vm, MIR_reg_t dest, VarExpr* expr
 
     return;
   }
+
   case SCOPE_CLASS: {
     MIR_reg_t ptr = MIR_reg(vm->ctx, "this.0", vm->function->u.func);
     MIR_append_insn(
@@ -4344,9 +4349,12 @@ static void generate_variable_expression(CyVM* vm, MIR_reg_t dest, VarExpr* expr
 
     return;
   }
-  default:
-    UNREACHABLE("Unhandled scope type");
+
+  case SCOPE_NONE:
+    break;
   }
+
+  UNREACHABLE("Unhandled scope type");
 }
 
 static void generate_assignment_expression(CyVM* vm, MIR_reg_t dest, AssignExpr* expression)
@@ -4360,11 +4368,15 @@ static void generate_assignment_expression(CyVM* vm, MIR_reg_t dest, AssignExpr*
   {
     switch (variable->scope)
     {
-    case SCOPE_LOCAL: {
+    case SCOPE_LOCAL:
+    case SCOPE_THIS: {
+      MIR_reg_t reg = variable->scope == SCOPE_THIS
+                        ? MIR_reg(vm->ctx, "this.0", vm->function->u.func)
+                        : variable->reg;
+
       MIR_append_insn(vm->ctx, vm->function,
                       MIR_new_insn(vm->ctx, data_type_to_mov_type(expression->data_type),
-                                   MIR_new_reg_op(vm->ctx, variable->reg),
-                                   MIR_new_reg_op(vm->ctx, value)));
+                                   MIR_new_reg_op(vm->ctx, reg), MIR_new_reg_op(vm->ctx, value)));
 
       MIR_append_insn(vm->ctx, vm->function,
                       MIR_new_insn(vm->ctx, data_type_to_mov_type(expression->data_type),
@@ -4419,9 +4431,11 @@ static void generate_assignment_expression(CyVM* vm, MIR_reg_t dest, AssignExpr*
       return;
     }
 
-    default:
-      UNREACHABLE("Unhandled scope type");
+    case SCOPE_NONE:
+      break;
     }
+
+    UNREACHABLE("Unhandled scope type");
   }
   else
   {
@@ -5167,7 +5181,7 @@ static void generate_variable_declaration(CyVM* vm, VarStmt* statement)
 
 static void generate_function_declaration(CyVM* vm, FuncStmt* statement)
 {
-  if (statement->import)
+  if (statement->imported)
     return;
 
   if (statement->item == NULL || statement->proto == NULL)
@@ -5223,11 +5237,8 @@ static void generate_function_template_declaration(CyVM* vm, FuncTemplateStmt* s
 
 static void generate_class_declaration(CyVM* vm, ClassStmt* statement)
 {
-  ArrayFuncStmt initializer_functions = {
-    .size = 0,
-    .cap = 1,
-    .elems = alloca(sizeof(FuncStmt)),
-  };
+  ArrayFuncStmt initializer_functions;
+  array_init(&initializer_functions);
 
   FuncStmt* function;
   array_foreach(&statement->functions, function)
@@ -5437,10 +5448,10 @@ static void init_function_declaration(CyVM* vm, FuncStmt* statement)
     MIR_new_proto_arr(vm->ctx, memory_sprintf("%s.proto", statement->name.lexeme),
                       statement->data_type.type != TYPE_VOID, res_types, vars.size, vars.elems);
 
-  if (statement->import)
+  if (statement->imported)
   {
     statement->item = MIR_new_import(vm->ctx, statement->name.lexeme);
-    MIR_load_external(vm->ctx, statement->name.lexeme, (uintptr_t)statement->import);
+    MIR_load_external(vm->ctx, statement->name.lexeme, statement->address);
   }
   else
   {
@@ -5468,11 +5479,8 @@ static void init_function_template_declaration(CyVM* vm, FuncTemplateStmt* state
 
 static void init_class_declaration(CyVM* vm, ClassStmt* statement)
 {
-  ArrayFuncStmt initializer_functions = {
-    .size = 0,
-    .cap = 1,
-    .elems = alloca(sizeof(FuncStmt)),
-  };
+  ArrayFuncStmt initializer_functions;
+  array_init(&initializer_functions);
 
   FuncStmt* function;
   array_foreach(&statement->functions, function)
@@ -5500,18 +5508,13 @@ static void init_class_declaration(CyVM* vm, ClassStmt* statement)
       initializer_functions.size ? initializer_functions.elems[index] : NULL;
 
     const char* initalizer_name =
-      initializer_functions.size > 1
+      initializer_functions.size > 0
         ? function_data_type_to_string(statement->name.lexeme,
-                                       initializer_function->function_data_type)
-        : statement->name.lexeme;
+                                       initializer_function->function_data_type, false)
+        : memory_sprintf("%s()", statement->name.lexeme);
 
     ArrayMIR_var_t vars;
     array_init(&vars);
-
-    MIR_var_t var;
-    var.name = "this.0";
-    var.type = data_type_to_mir_type(DATA_TYPE(TYPE_OBJECT));
-    array_add(&vars, var);
 
     if (initializer_function)
     {
@@ -5534,6 +5537,9 @@ static void init_class_declaration(CyVM* vm, ClassStmt* statement)
     MIR_item_t proto = MIR_new_proto_arr(
       vm->ctx, memory_sprintf("%s.proto", initalizer_name), 1,
       (MIR_type_t[]){ data_type_to_sized_mir_type(DATA_TYPE(TYPE_OBJECT)) }, vars.size, vars.elems);
+
+    MIR_new_func_reg(vm->ctx, item->u.func, data_type_to_mir_type(DATA_TYPE(TYPE_OBJECT)),
+                     "this.0");
 
     if (initializer_function)
     {
@@ -5893,8 +5899,11 @@ int cyth_error(CyVM* vm)
   return vm->error;
 }
 
-int cyth_load_function(CyVM* vm, const char* signature, uintptr_t func)
+int cyth_load_function(CyVM* vm, const char* signature, uintptr_t address)
 {
+  if (!address)
+    return false;
+
   lexer_init(signature, signature, vm->error_callback);
   ArrayToken tokens = lexer_scan();
 
@@ -5902,10 +5911,13 @@ int cyth_load_function(CyVM* vm, const char* signature, uintptr_t func)
     return false;
 
   parser_init(tokens, vm->error_callback);
-  Stmt* statement = parser_parse_import_function_declaration_statement((void*)func);
+  Stmt* statement = parser_parse_import_function_declaration_statement();
 
   if (parser_errors() || statement == NULL)
     return false;
+
+  FuncStmt* function = &statement->func;
+  function->address = address;
 
   ArrayStmt statements;
   array_init(&statements);

@@ -1,6 +1,7 @@
 #include "array.h"
 #include "checker.h"
 #include "expression.h"
+#include "include/cyth.h"
 #include "lexer.h"
 #include "main.h"
 #include "map.h"
@@ -83,9 +84,11 @@ static struct
   MapStrbufInt string_constants;
   ArrayDebugInfo debug_info;
   MapSInt filenames;
+  const char* main_function;
   const char* function;
   int strings;
   int loop;
+  int this;
 
   void (*error_callback)(const char* filename, int start_line, int start_column, int end_line,
                          int end_column, const char* message);
@@ -4419,20 +4422,25 @@ static BinaryenExpressionRef generate_variable_expression(VarExpr* expression)
   switch (scope)
   {
   case SCOPE_LOCAL:
-    return BinaryenLocalGet(codegen.module, expression->variable->index, type);
+  case SCOPE_THIS:
+    return BinaryenLocalGet(codegen.module,
+                            scope == SCOPE_THIS ? codegen.this : expression->variable->index, type);
   case SCOPE_GLOBAL:
     return BinaryenGlobalGet(codegen.module, expression->name.lexeme, type);
   case SCOPE_CLASS: {
     BinaryenExpressionRef get =
       BinaryenStructGet(codegen.module, expression->variable->index,
-                        BinaryenLocalGet(codegen.module, 0, codegen.class), type, false);
+                        BinaryenLocalGet(codegen.module, codegen.this, codegen.class), type, false);
     generate_debug_info(expression->name, get, codegen.function);
 
     return get;
   }
-  default:
-    UNREACHABLE("Unhandled scope type");
+
+  case SCOPE_NONE:
+    break;
   }
+
+  UNREACHABLE("Unhandled scope type");
 }
 
 static BinaryenExpressionRef generate_assignment_expression(AssignExpr* expression)
@@ -4446,7 +4454,10 @@ static BinaryenExpressionRef generate_assignment_expression(AssignExpr* expressi
     switch (variable->scope)
     {
     case SCOPE_LOCAL:
-      return BinaryenLocalTee(codegen.module, variable->index, value, type);
+    case SCOPE_THIS:
+      return BinaryenLocalTee(codegen.module,
+                              variable->scope == SCOPE_THIS ? codegen.this : variable->index, value,
+                              type);
 
     case SCOPE_GLOBAL: {
       BinaryenExpressionRef list[] = {
@@ -4462,7 +4473,7 @@ static BinaryenExpressionRef generate_assignment_expression(AssignExpr* expressi
       if (expression->target->type == EXPR_ACCESS)
         ref = generate_expression(expression->target->access.expr);
       else
-        ref = BinaryenLocalGet(codegen.module, 0, codegen.class);
+        ref = BinaryenLocalGet(codegen.module, codegen.this, codegen.class);
 
       BinaryenExpressionRef list[] = {
         BinaryenStructSet(codegen.module, variable->index, ref, value),
@@ -4475,9 +4486,11 @@ static BinaryenExpressionRef generate_assignment_expression(AssignExpr* expressi
       return BinaryenBlock(codegen.module, NULL, list, sizeof(list) / sizeof_ptr(list), type);
     }
 
-    default:
-      UNREACHABLE("Unhandled scope type");
+    case SCOPE_NONE:
+      break;
     }
+
+    UNREACHABLE("Unhandled scope type");
   }
   else
   {
@@ -4970,7 +4983,7 @@ static BinaryenExpressionRef generate_variable_declaration(VarStmt* statement)
 static BinaryenExpressionRef generate_function_declaration(FuncStmt* statement)
 {
   if (BinaryenGetFunction(codegen.module, statement->name.lexeme) &&
-      strcmp(codegen.function, "<start>") != 0)
+      strcmp(codegen.function, codegen.main_function) != 0)
     return NULL;
 
   ArrayBinaryenType parameter_types;
@@ -5004,9 +5017,11 @@ static BinaryenExpressionRef generate_function_declaration(FuncStmt* statement)
   BinaryenType params = BinaryenTypeCreate(parameter_types.elems, parameter_types.size);
   BinaryenType results = data_type_to_binaryen_type(statement->data_type);
 
-  if (statement->import)
+  if (statement->imported)
   {
-    BinaryenAddFunctionImport(codegen.module, name, statement->import, name, params, results);
+    BinaryenAddFunctionImport(codegen.module, name, statement->module_name,
+                              statement->import_name ? statement->import_name : name, params,
+                              results);
 
     if (parameters_contain_string)
       generate_string_export_functions();
@@ -5053,14 +5068,13 @@ static BinaryenExpressionRef generate_function_template_declaration(FuncTemplate
 
 static void generate_class_body_declaration(ClassStmt* statement, BinaryenHeapType heap_type)
 {
-  ArrayFuncStmt initializer_functions = {
-    .size = 0,
-    .cap = 1,
-    .elems = alloca(sizeof(FuncStmt)),
-  };
+  ArrayFuncStmt initializer_functions;
+  array_init(&initializer_functions);
 
+  int previous_this = codegen.this;
   BinaryenType previous_class = codegen.class;
   codegen.class = statement->ref;
+  codegen.this = 0;
 
   FuncStmt* function;
   array_foreach(&statement->functions, function)
@@ -5085,13 +5099,14 @@ static void generate_class_body_declaration(ClassStmt* statement, BinaryenHeapTy
       initializer_functions.size ? initializer_functions.elems[index] : NULL;
 
     const char* initalizer_name =
-      initializer_functions.size > 1
+      initializer_functions.size > 0
         ? function_data_type_to_string(statement->name.lexeme,
-                                       initializer_function->function_data_type)
-        : statement->name.lexeme;
+                                       initializer_function->function_data_type, false)
+        : memory_sprintf("%s()", statement->name.lexeme);
 
     const char* previous_function = codegen.function;
     codegen.function = initalizer_name;
+    codegen.this = initializer_function ? initializer_function->parameters.size - 1 : 0;
 
     VarStmt* variable;
     ArrayBinaryenExpressionRef default_initializers;
@@ -5105,7 +5120,6 @@ static void generate_class_body_declaration(ClassStmt* statement, BinaryenHeapTy
 
     ArrayBinaryenType parameter_types;
     array_init(&parameter_types);
-    array_add(&parameter_types, statement->ref);
 
     BinaryenExpressionRef initializer_function_call = NULL;
     if (initializer_function)
@@ -5114,14 +5128,14 @@ static void generate_class_body_declaration(ClassStmt* statement, BinaryenHeapTy
 
       ArrayBinaryenExpressionRef parameters;
       array_init(&parameters);
-      array_add(&parameters, BinaryenLocalGet(codegen.module, 0, statement->ref));
+      array_add(&parameters, BinaryenLocalGet(codegen.module, codegen.this, statement->ref));
 
       for (unsigned int i = 1; i < initializer_function->parameters.size; i++)
       {
         VarStmt* parameter = array_at(&initializer_function->parameters, i);
         BinaryenType parameter_type = data_type_to_binaryen_type(parameter->data_type);
 
-        array_add(&parameters, BinaryenLocalGet(codegen.module, i, parameter_type));
+        array_add(&parameters, BinaryenLocalGet(codegen.module, i - 1, parameter_type));
         array_add(&parameter_types, parameter_type);
       }
 
@@ -5133,13 +5147,14 @@ static void generate_class_body_declaration(ClassStmt* statement, BinaryenHeapTy
 
     BinaryenType initializer_params =
       BinaryenTypeCreate(parameter_types.elems, parameter_types.size);
-    BinaryenFunctionRef function = BinaryenAddFunction(
-      codegen.module, initalizer_name, initializer_params, statement->ref, NULL, 0, NULL);
+    BinaryenFunctionRef function =
+      BinaryenAddFunction(codegen.module, initalizer_name, initializer_params, statement->ref,
+                          (BinaryenType[]){ statement->ref }, 1, NULL);
 
     ArrayBinaryenExpressionRef initializer_body;
     array_init(&initializer_body);
     array_add(&initializer_body,
-              BinaryenLocalSet(codegen.module, 0,
+              BinaryenLocalSet(codegen.module, codegen.this,
                                BinaryenStructNew(codegen.module, default_initializers.elems,
                                                  default_initializers.size, heap_type)));
 
@@ -5147,7 +5162,7 @@ static void generate_class_body_declaration(ClassStmt* statement, BinaryenHeapTy
     {
       if (variable->initializer)
       {
-        BinaryenExpressionRef ref = BinaryenLocalGet(codegen.module, 0, statement->ref);
+        BinaryenExpressionRef ref = BinaryenLocalGet(codegen.module, codegen.this, statement->ref);
         BinaryenExpressionRef value = generate_expression(variable->initializer);
         array_add(&initializer_body,
                   BinaryenStructSet(codegen.module, variable->index, ref, value));
@@ -5157,7 +5172,7 @@ static void generate_class_body_declaration(ClassStmt* statement, BinaryenHeapTy
     if (initializer_function_call)
       array_add(&initializer_body, initializer_function_call);
 
-    array_add(&initializer_body, BinaryenLocalGet(codegen.module, 0, statement->ref));
+    array_add(&initializer_body, BinaryenLocalGet(codegen.module, codegen.this, statement->ref));
 
     BinaryenExpressionRef body = BinaryenBlock(codegen.module, NULL, initializer_body.elems,
                                                initializer_body.size, statement->ref);
@@ -5170,6 +5185,7 @@ static void generate_class_body_declaration(ClassStmt* statement, BinaryenHeapTy
   } while (index < initializer_functions.size);
 
   codegen.class = previous_class;
+  codegen.this = previous_this;
 }
 
 static void finalize_type_builder(ArrayTypeBuilderSubtype* subtypes,
@@ -5387,6 +5403,8 @@ void cyth_wasm_init(void)
 {
   array_init(&codegen.statements_list);
   map_init_sint(&codegen.filenames, 0, 0);
+
+  codegen.main_function = "<start>";
 }
 
 int cyth_wasm_load_string(const char* filename, const char* string)
@@ -5442,8 +5460,22 @@ int cyth_wasm_load_string(const char* filename, const char* string)
   return true;
 }
 
-int cyth_wasm_load_function(const char* signature, const char* module)
+int cyth_wasm_load_function(const char* signature, const char* module_name)
 {
+  return cyth_wasm_load_function_with_name(signature, module_name, NULL);
+}
+
+int cyth_wasm_load_function_with_name(const char* signature, const char* module_name,
+                                      const char* import_name)
+{
+  if (!module_name)
+    return false;
+
+  module_name = memory_strdup(module_name);
+
+  if (import_name)
+    import_name = memory_strdup(import_name);
+
   lexer_init(signature, (char*)signature, codegen.error_callback);
   ArrayToken tokens = lexer_scan();
 
@@ -5451,10 +5483,14 @@ int cyth_wasm_load_function(const char* signature, const char* module)
     return false;
 
   parser_init(tokens, codegen.error_callback);
-  Stmt* statement = parser_parse_import_function_declaration_statement(module);
+  Stmt* statement = parser_parse_import_function_declaration_statement();
 
   if (parser_errors() || statement == NULL)
     return false;
+
+  FuncStmt* function = &statement->func;
+  function->module_name = module_name;
+  function->import_name = import_name;
 
   ArrayStmt statements;
   array_init(&statements);
@@ -5475,7 +5511,8 @@ int cyth_wasm_compile(int compile, int logging)
 
   codegen.loop = 0;
   codegen.strings = 0;
-  codegen.function = "<start>";
+  codegen.this = -1;
+  codegen.function = codegen.main_function;
   codegen.module = BinaryenModuleCreate();
   codegen.class = BinaryenTypeNone();
 
@@ -5565,6 +5602,12 @@ int cyth_wasm_compile(int compile, int logging)
 clean_up:
   memory_reset();
   return result;
+}
+
+void cyth_wasm_set_entry_point_name(const char* name)
+{
+  if (name && *name)
+    codegen.main_function = memory_strdup(name);
 }
 
 void cyth_wasm_set_error_callback(void (*error_callback)(const char* filename, int start_line,
