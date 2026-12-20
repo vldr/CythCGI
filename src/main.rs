@@ -45,7 +45,7 @@ struct Script {
 
 #[derive(Default)]
 struct Context {
-    input: String,
+    input: Vec<u8>,
     output: String,
     headers: String,
     connections: Vec<ConnectionThreadSafe>,
@@ -56,6 +56,23 @@ struct Context {
     imports: Rc<Vec<Import>>,
     functions: Rc<Functions>,
 }
+
+fn ensure_parent_dir(path: &str) {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn make_world_readable(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+}
+
+#[cfg(not(unix))]
+fn make_world_readable(_path: &str) {}
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -354,7 +371,7 @@ Map<string, string> parseQuery(string query)
         string[] parts = pair.split("=")
 
         if parts.length == 2
-            result.insert(parts[0], urlDecode(parts[1]))
+            result[parts[0]] = urlDecode(parts[1])
 
     return result
 
@@ -827,7 +844,7 @@ fn run_script(req: &mut Request, context: &mut Context, script: &Script) {
     context.headers.clear();
     context.output.clear();
     context.input.clear();
-    req.stdin().read_to_string(&mut context.input).ok();
+    req.stdin().read_to_end(&mut context.input).ok();
 
     unsafe { cyth_run(script.vm) };
 
@@ -1011,10 +1028,76 @@ fn compile_script(vm: *const c_void) -> c_int {
 
         unsafe extern "C" fn body() -> *const CyString {
             let context = unsafe { &mut *CONTEXT };
-
-            cyth_new_string(&context.input)
+            let text = String::from_utf8_lossy(&context.input);
+            cyth_new_string(&text)
         }
         cyth_load_function(vm, c"string body()".as_ptr(), body as *const c_void);
+
+        unsafe extern "C" fn file_exists(path: *const CyString) -> bool {
+            Path::new(cyth_string_to_str(path)).exists()
+        }
+        cyth_load_function(vm, c"bool fileExists(string path)".as_ptr(), file_exists as *const c_void);
+
+        unsafe extern "C" fn file_size(path: *const CyString) -> c_int {
+            match fs::metadata(cyth_string_to_str(path)) {
+                Ok(m) => m.len() as c_int,
+                Err(_) => -1,
+            }
+        }
+        cyth_load_function(vm, c"int fileSize(string path)".as_ptr(), file_size as *const c_void);
+
+        unsafe extern "C" fn write_file(path: *const CyString, content: *const CyString) -> bool {
+            let path = cyth_string_to_str(path);
+            let content = cyth_string_to_str(content);
+            ensure_parent_dir(path);
+            if fs::write(path, content.as_bytes()).is_ok() {
+                make_world_readable(path);
+                true
+            } else {
+                false
+            }
+        }
+        cyth_load_function(vm, c"bool writeFile(string path, string content)".as_ptr(), write_file as *const c_void);
+
+        unsafe extern "C" fn delete_file(path: *const CyString) -> bool {
+            fs::remove_file(cyth_string_to_str(path)).is_ok()
+        }
+        cyth_load_function(vm, c"bool deleteFile(string path)".as_ptr(), delete_file as *const c_void);
+
+        unsafe extern "C" fn copy_file(src: *const CyString, dst: *const CyString) -> bool {
+            let src = cyth_string_to_str(src);
+            let dst = cyth_string_to_str(dst);
+            ensure_parent_dir(dst);
+            if fs::copy(src, dst).is_ok() {
+                make_world_readable(dst);
+                true
+            } else {
+                false
+            }
+        }
+        cyth_load_function(vm, c"bool copyFile(string src, string dst)".as_ptr(), copy_file as *const c_void);
+
+        unsafe extern "C" fn move_file(src: *const CyString, dst: *const CyString) -> bool {
+            let src = cyth_string_to_str(src);
+            let dst = cyth_string_to_str(dst);
+            ensure_parent_dir(dst);
+            if fs::rename(src, dst).is_ok() {
+                make_world_readable(dst);
+                return true;
+            }
+            if fs::copy(src, dst).is_ok() {
+                let _ = fs::remove_file(src);
+                make_world_readable(dst);
+                return true;
+            }
+            false
+        }
+        cyth_load_function(vm, c"bool moveFile(string src, string dst)".as_ptr(), move_file as *const c_void);
+
+        unsafe extern "C" fn create_dir(path: *const CyString) -> bool {
+            fs::create_dir_all(cyth_string_to_str(path)).is_ok()
+        }
+        cyth_load_function(vm, c"bool createDir(string path)".as_ptr(), create_dir as *const c_void);
 
         unsafe extern "C" fn query() -> *const CyString {
             let context = unsafe { &mut *CONTEXT };
